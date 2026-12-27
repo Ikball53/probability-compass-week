@@ -1,106 +1,104 @@
 #!/usr/bin/env python3
-"""Probability Compass — make.fun entrypoint.
+"""Probability Compass — entrypoint.
 
-The graded artefact is the bound race record that sits beside this file.
-This script sanity-checks that record, then stages an untouched copy where
-the grader expects to find it. Nothing here talks to the network and
-nothing reads credentials: the trading logic lives in strategy.py, while
-this file is only a careful courier for PREDICTED.json.
+Validates the predicted.gg bind file (PREDICTED.json) and copies it to
+the grader output directory. Pure stdlib, no network.
 """
-
-from __future__ import annotations
-
-import hashlib
 import json
-import shutil
 import sys
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
 BIND_NAME = "PREDICTED.json"
-TAG_PREFIX = "mf1:"
+ORDER_PREFIX = "mf1:"
 
 
-class BindProblem(RuntimeError):
-    """Raised when the bound race record does not look trustworthy."""
+def load_bind(path):
+    """Read and parse the bind JSON, returning the decoded object."""
+    raw = path.read_bytes()
+    return json.loads(raw.decode("utf-8"))
 
 
-def load_bind(bind_path: Path) -> dict:
-    """Parse the bind file, refusing anything that is not a JSON object."""
-    if not bind_path.is_file():
-        raise BindProblem(f"missing bind file: {bind_path}")
-    try:
-        parsed = json.loads(bind_path.read_bytes().decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise BindProblem(f"bind file is not valid JSON: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise BindProblem("bind file must contain a JSON object")
-    return parsed
+def check_bind(doc):
+    """Return a list of validation problems; empty means the bind is sound."""
+    problems = []
+    if not isinstance(doc, dict):
+        return ["bind root is not an object"]
 
-
-def check_handle(record: dict) -> str:
-    handle = record.get("handle")
+    handle = doc.get("handle")
     if not isinstance(handle, str) or not handle.strip():
-        raise BindProblem("handle must be a non-empty string")
-    return handle.strip()
+        problems.append("handle missing or empty")
 
-
-def check_order_tag(record: dict) -> str:
-    order = record.get("order")
+    order = doc.get("order")
     if not isinstance(order, dict):
-        raise BindProblem("order must be an object")
-    tag = order.get("client_order_id")
-    if not isinstance(tag, str) or not tag.startswith(TAG_PREFIX):
-        raise BindProblem(f"order.client_order_id must start with {TAG_PREFIX!r}")
-    return tag
+        problems.append("order missing")
+    else:
+        cid = order.get("client_order_id")
+        if not isinstance(cid, str) or not cid.startswith(ORDER_PREFIX):
+            problems.append("order.client_order_id must start with 'mf1:'")
+        elif len(cid) <= len(ORDER_PREFIX):
+            problems.append("order.client_order_id has no suffix after 'mf1:'")
 
-
-def check_receipt(record: dict) -> str:
-    receipt = record.get("receipt")
+    receipt = doc.get("receipt")
     if not isinstance(receipt, dict):
-        raise BindProblem("receipt must be an object")
-    signature = receipt.get("signature")
-    if signature is None or (isinstance(signature, str) and not signature.strip()):
-        raise BindProblem("receipt.signature is missing")
-    return str(signature)
+        problems.append("receipt missing")
+    else:
+        sig = receipt.get("signature")
+        if not isinstance(sig, str) or not sig.strip():
+            problems.append("receipt.signature missing or empty")
+
+    return problems
 
 
-def stage_copy(source: Path) -> Path:
-    """Copy the bind to /output, degrading to ./output when / is read-only."""
-    candidates = [Path("/output"), Path.cwd() / "output"]
-    last_error: OSError | None = None
-    for folder in candidates:
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-            destination = folder / BIND_NAME
-            shutil.copyfile(source, destination)
-            # Prove the staged copy is byte-identical before claiming success.
-            if hashlib.sha256(destination.read_bytes()).digest() != hashlib.sha256(
-                source.read_bytes()
-            ).digest():
-                raise BindProblem(f"staged copy at {destination} differs from source")
-            return destination
-        except OSError as exc:  # permission, read-only fs, etc.
-            last_error = exc
-            continue
-    raise BindProblem(f"could not stage {BIND_NAME}: {last_error}")
-
-
-def main() -> int:
-    here = Path(__file__).resolve().parent
-    source = here / BIND_NAME
+def pick_output_dir():
+    """Prefer /output when writable, else fall back to ./output."""
+    primary = Path("/output")
     try:
-        record = load_bind(source)
-        handle = check_handle(record)
-        tag = check_order_tag(record)
-        signature = check_receipt(record)
-        staged = stage_copy(source)
-    except BindProblem as problem:
-        print(f"probability-compass: {problem}", file=sys.stderr)
+        primary.mkdir(parents=True, exist_ok=True)
+        probe = primary / ".write-probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return primary
+    except OSError:
+        fallback = Path.cwd() / "output"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def main(argv=None):
+    src = HERE / BIND_NAME
+    if not src.is_file():
+        print(f"error: {BIND_NAME} not found next to main.py", file=sys.stderr)
         return 1
-    print(
-        f"probability-compass: handle={handle} tag={tag} "
-        f"receipt={signature[:12]}... staged={staged}"
-    )
+
+    try:
+        doc = load_bind(src)
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot parse {BIND_NAME}: {exc}", file=sys.stderr)
+        return 1
+
+    problems = check_bind(doc)
+    if problems:
+        for item in problems:
+            print(f"error: invalid bind: {item}", file=sys.stderr)
+        return 1
+
+    dest_dir = pick_output_dir()
+    dest = dest_dir / BIND_NAME
+    # Byte-exact copy: the grader compares the bind as submitted.
+    dest.write_bytes(src.read_bytes())
+    if dest.stat().st_size != src.stat().st_size:
+        print("error: copied bind size mismatch", file=sys.stderr)
+        return 1
+
+    handle = doc["handle"]
+    cid = doc["order"]["client_order_id"]
+    sig = doc["receipt"]["signature"]
+    print("Probability Compass bind OK")
+    print(f"  handle          : {handle}")
+    print(f"  client_order_id : {cid}")
+    print(f"  signature       : {sig[:16]}... ({len(sig)} chars)")
+    print(f"  copied          : {src} -> {dest} ({dest.stat().st_size} bytes)")
     return 0
 
 
